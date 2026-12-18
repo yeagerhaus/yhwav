@@ -121,6 +121,9 @@ final class AudioEnginePlayer {
 	private var currentFile: AVAudioFile?
 	/// Active deck's player timeline → position in the current track (see `PlaybackClock`).
 	private var clock = PlaybackClock()
+	/// How each loaded track's file was obtained ("download" = user download on disk, "cache" = fetched into
+	/// the native cache), for the signal-path readout. Only the current/prepared tracks are kept.
+	private var sourceKindByTrack: [String: String] = [:]
 
 	private var nextFile: AVAudioFile?
 	private var nextTrackId: String?
@@ -424,6 +427,7 @@ final class AudioEnginePlayer {
 
 		currentFile = file
 		currentTrackId = trackId
+		noteSourceKind(url.isFileURL ? "download" : "cache", for: trackId)
 		let sampleRate = file.processingFormat.sampleRate
 		// Start offset (e.g. restoring saved playback position): schedule a segment from that frame.
 		let startFrame: AVAudioFramePosition = {
@@ -724,6 +728,8 @@ final class AudioEnginePlayer {
 			yhLog("YhwavAudio: scheduleNext trackId=\(trackId) stale (gen \(gen) != \(playGeneration))")
 			return
 		}
+
+		noteSourceKind(url.isFileURL ? "download" : "cache", for: trackId)
 
 		if crossfadeEnabled && !forceGapless {
 			let idle = idleNode
@@ -1228,6 +1234,102 @@ final class AudioEnginePlayer {
 
 		trackEndWallTime = now
 		delegate?.enginePlayer(self, didFinishTrack: trackId)
+	}
+
+	// MARK: - Signal path (diagnostics)
+
+	private func noteSourceKind(_ kind: String, for trackId: String) {
+		let keep: Set<String> = [trackId, currentTrackId, nextTrackId, crossfadeIdleTrackId].reduce(into: []) { set, id in
+			if let id { set.insert(id) }
+		}
+		sourceKindByTrack = sourceKindByTrack.filter { keep.contains($0.key) }
+		sourceKindByTrack[trackId] = kind
+	}
+
+	/// What the engine is doing with the current track, stage by stage, as raw facts (formats, rates,
+	/// states). The JS side turns this into a readable signal path.
+	func signalPath() -> [String: Any] {
+		guard let engine = engine, deckA != nil, let mixerNode = mixerNode else { return ["engineRunning": false] }
+		var out: [String: Any] = [
+			"engineRunning": engine.isRunning,
+			"isPlaying": _isPlaying,
+			"volume": Double(_volume),
+			"deckSampleRate": activeNode.outputFormat(forBus: 0).sampleRate,
+			"mixerSampleRate": mixerNode.outputFormat(forBus: 0).sampleRate,
+			"outputMixerSampleRate": engine.mainMixerNode.outputFormat(forBus: 0).sampleRate,
+			"dspUnitPresent": dspNode != nil,
+		]
+		if let id = currentTrackId { out["trackId"] = id }
+
+		if isStreaming {
+			var source: [String: Any] = ["kind": "stream"]
+			if let format = streamingSource?.sourceFormat { source.merge(Self.describeEncoded(format)) { _, new in new } }
+			out["source"] = source
+			if let rate = streamReadFormat?.sampleRate { out["decoderSampleRate"] = rate }
+		} else if let file = currentFile {
+			var source: [String: Any] = ["kind": currentTrackId.flatMap { sourceKindByTrack[$0] } ?? "cache"]
+			source.merge(Self.describeEncoded(file.fileFormat)) { _, new in new }
+			let seconds = Double(file.length) / file.processingFormat.sampleRate
+			if seconds > 0, let size = (try? FileManager.default.attributesOfItem(atPath: file.url.path))?[.size] as? NSNumber {
+				source["bitrateKbps"] = size.doubleValue * 8 / seconds / 1000
+			}
+			out["source"] = source
+			out["decoderSampleRate"] = file.processingFormat.sampleRate
+		}
+
+		if let tp = timePitchNode { out["timePitch"] = ["rate": Double(tp.rate), "bypassed": tp.bypass] }
+		out["crossfade"] = [
+			"enabled": crossfadeEnabled,
+			"inProgress": crossfadeInProgress,
+			"curve": crossfadeCurve.rawValue,
+			"lowpassTail": crossfadeLowpassTailEnabled,
+			"nextPrepared": preparedNextTrackId != nil,
+		] as [String: Any]
+		return out
+	}
+
+	/// Codec / rate / channels / source bit depth of an encoded format (file or stream header).
+	private static func describeEncoded(_ format: AVAudioFormat) -> [String: Any] {
+		let asbd = format.streamDescription.pointee
+		var out: [String: Any] = [
+			"codec": codecName(asbd.mFormatID),
+			"sampleRate": asbd.mSampleRate,
+			"channels": Int(asbd.mChannelsPerFrame),
+		]
+		switch asbd.mFormatID {
+		case kAudioFormatLinearPCM:
+			if asbd.mBitsPerChannel > 0 { out["bitDepth"] = Int(asbd.mBitsPerChannel) }
+		case kAudioFormatAppleLossless, kAudioFormatFLAC:
+			// Lossless codecs carry the source PCM depth in the flags (kAppleLosslessFormatFlag_*BitSourceData).
+			switch asbd.mFormatFlags {
+			case 1: out["bitDepth"] = 16
+			case 2: out["bitDepth"] = 20
+			case 3: out["bitDepth"] = 24
+			case 4: out["bitDepth"] = 32
+			default: break
+			}
+		default:
+			break
+		}
+		return out
+	}
+
+	private static func codecName(_ id: AudioFormatID) -> String {
+		switch id {
+		case kAudioFormatFLAC: return "FLAC"
+		case kAudioFormatAppleLossless: return "ALAC"
+		case kAudioFormatLinearPCM: return "PCM"
+		case kAudioFormatMPEGLayer3: return "MP3"
+		case kAudioFormatMPEG4AAC: return "AAC"
+		case kAudioFormatMPEG4AAC_HE: return "HE-AAC"
+		case kAudioFormatMPEG4AAC_HE_V2: return "HE-AAC v2"
+		case kAudioFormatOpus: return "Opus"
+		case kAudioFormatAC3: return "AC-3"
+		case kAudioFormatEnhancedAC3: return "E-AC-3"
+		default:
+			let bytes = withUnsafeBytes(of: id.bigEndian) { Array($0) }
+			return String(bytes: bytes, encoding: .ascii)?.trimmingCharacters(in: .whitespaces) ?? "\(id)"
+		}
 	}
 
 	// MARK: - Format handling

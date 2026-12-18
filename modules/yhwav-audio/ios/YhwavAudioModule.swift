@@ -443,6 +443,26 @@ public final class YhwavAudioModule: Module {
 			return record
 		}.runOnQueue(.main)
 
+		/// Diagnostics: what the active backend is doing with the current track (source format, sample rates at
+		/// each stage, DSP state, output route). `resetMeters` clears the limiter peak meter after reading.
+		AsyncFunction("getSignalPath") { (resetMeters: Bool?) -> [String: Any] in
+			var out: [String: Any]
+			if self.usingPodcastBackend {
+				out = ["backend": "podcast"]
+			} else {
+				out = self.enginePlayer?.signalPath() ?? ["engineRunning": false]
+				out["backend"] = "engine"
+				out["dsp"] = AudioDSPState.shared.snapshot(resetMeter: resetMeters ?? false)
+			}
+			let session = AVAudioSession.sharedInstance()
+			out["output"] = [
+				"sampleRate": session.sampleRate,
+				"ioBufferMs": session.ioBufferDuration * 1000,
+				"routes": session.currentRoute.outputs.map { ["name": $0.portName, "type": $0.portType.rawValue] },
+			] as [String: Any]
+			return out
+		}.runOnQueue(.main)
+
 		AsyncFunction("getActiveTrackIndex") { () -> Int in
 			return self.currentActiveTrackIndex()
 		}.runOnQueue(.main)

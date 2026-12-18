@@ -38,6 +38,12 @@ final class AudioDSPState {
 	private var pendingLimiterLookahead = 2
 	private var pendingLimiterRelease: Float = 0
 	private var pendingResetLimiter = true
+	// Diagnostics (signal path readout); not consumed by the render thread.
+	private var pendingGainDb: Float = 0
+	private var pendingTrackGainDb: Float?
+	private var pendingSampleRate: Double = 44100
+	/// Lowest limiter gain the render thread has published since the last resetting `snapshot`.
+	private var pendingMeterMinGain: Float = 1
 
 	// MARK: Render-side state — touched only on the render thread
 	private var renderVersion: UInt64 = .max
@@ -76,6 +82,8 @@ final class AudioDSPState {
 	private var limBoxSum: Double = 0
 	private var limRelGain: Float = 1
 	private var limFrame = 0
+	/// Lowest gain applied since the last publish to `pendingMeterMinGain` (render-owned).
+	private var limMeterMinGain: Float = 1
 	/// Per-channel sample pointers for the current buffer (filled per render call, never reallocated).
 	private let limChannels: UnsafeMutablePointer<UnsafeMutablePointer<Float>>
 	private let limDummyChannel: UnsafeMutablePointer<Float>
@@ -141,7 +149,10 @@ final class AudioDSPState {
 
 	func setOutputGainDb(_ db: Float) {
 		let linear = powf(10.0, db / 20.0)
-		update { pendingGainLinear = linear }
+		update {
+			pendingGainLinear = linear
+			pendingGainDb = db
+		}
 	}
 
 	func setNormalizationEnabled(_ v: Bool) {
@@ -157,7 +168,10 @@ final class AudioDSPState {
 	func setTrackGainDb(_ db: Float?) {
 		let clamped = max(-15, min(12, db ?? 0))
 		let linear = powf(10.0, clamped / 20.0)
-		update { pendingTrackGainLinear = linear }
+		update {
+			pendingTrackGainLinear = linear
+			pendingTrackGainDb = db == nil ? nil : clamped
+		}
 	}
 
 	func setEqualizerBands(_ bands: [(frequency: Float, gain: Float)], sampleRate: Float) {
@@ -187,7 +201,38 @@ final class AudioDSPState {
 			pendingLimiterLookahead = lookahead
 			pendingLimiterRelease = release
 			pendingResetLimiter = true
+			pendingSampleRate = sampleRate
 		}
+	}
+
+	/// Control-side readout for the signal-path diagnostics. With `resetMeter`, the limiter's peak-reduction
+	/// meter is cleared after reading, so each resetting read reports the peak since the previous one.
+	func snapshot(resetMeter: Bool) -> [String: Any] {
+		os_unfair_lock_lock(lock)
+		let eq = pendingEqEnabled
+		let bands = pendingBandCount
+		let gainDb = pendingGainDb
+		let normalize = pendingNormalize
+		let mono = pendingMono
+		let trackGainDb = pendingTrackGainDb
+		let lookahead = pendingLimiterLookahead
+		let sampleRate = pendingSampleRate
+		let meterMinGain = pendingMeterMinGain
+		if resetMeter { pendingMeterMinGain = 1 }
+		os_unfair_lock_unlock(lock)
+
+		var out: [String: Any] = [
+			"eqEnabled": eq,
+			"eqBandCount": bands,
+			"outputGainDb": Double(gainDb),
+			"normalizationEnabled": normalize,
+			"monoEnabled": mono,
+			"limiterCeilingDb": Double(20 * log10(Self.limiterCeiling)),
+			"limiterLookaheadMs": sampleRate > 0 ? Double(lookahead) / sampleRate * 1000 : 0,
+			"limiterPeakReductionDb": meterMinGain < 1 ? Double(20 * log10(max(meterMinGain, 1e-6))) : 0,
+		]
+		if let trackGainDb { out["trackGainDb"] = Double(trackGainDb) }
+		return out
 	}
 
 	private static func limiterParameters(sampleRate: Double) -> (lookahead: Int, release: Float) {
@@ -218,6 +263,9 @@ final class AudioDSPState {
 	/// Copy pending parameters into render-owned storage without ever blocking the render thread.
 	private func syncParametersIfPossible() {
 		guard os_unfair_lock_trylock(lock) else { return }
+		// Publish the limiter meter (previous buffers) while we hold the lock anyway.
+		if limMeterMinGain < pendingMeterMinGain { pendingMeterMinGain = limMeterMinGain }
+		limMeterMinGain = 1
 		if pendingVersion != renderVersion {
 			rEqEnabled = pendingEqEnabled
 			rGainLinear = pendingGainLinear
@@ -405,6 +453,7 @@ final class AudioDSPState {
 		let ceiling = limCeiling
 		let release = limRelease
 		let invLookahead = 1.0 / Double(lookahead)
+		var meterMinGain = limMeterMinGain
 
 		var offset = 0
 		for _ in 0..<frameCount {
@@ -444,6 +493,7 @@ final class AudioDSPState {
 				limBoxSum = sum
 			}
 			let gain = Float(limBoxSum * invLookahead)
+			if gain < meterMinGain { meterMinGain = gain }
 
 			for ch in 0..<channelCount {
 				let sample = limChannels[ch] + offset
@@ -457,6 +507,7 @@ final class AudioDSPState {
 			limFrame &+= 1
 			offset += stride
 		}
+		limMeterMinGain = meterMinGain
 	}
 
 	/// Multiply one channel by a gain that ramps linearly from `from` to `to` across the buffer.

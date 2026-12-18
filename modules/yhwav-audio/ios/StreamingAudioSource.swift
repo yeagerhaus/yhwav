@@ -418,6 +418,10 @@ final class StreamingAudioSource: NSObject {
 
 	var hasFormat: Bool { stateLock.guarded { dataFormat != nil && converter != nil } }
 
+	/// The stream's own encoded format as parsed from its bytes (e.g. FLAC, 96 kHz), before conversion to
+	/// `readFormat`. nil until the parser has seen the header.
+	var sourceFormat: AVAudioFormat? { stateLock.guarded { dataFormat } }
+
 	var isParsingComplete: Bool { stateLock.guarded { parsingComplete } }
 
 	/// Seconds of audio parsed (and thus schedulable) so far.

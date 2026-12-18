@@ -1,5 +1,6 @@
 import { fetch } from 'expo/fetch';
 import { getIsOfflineMode } from '@/hooks/useOfflineModeStore';
+import { parsePlexAudioFormat } from '@/lib/audioFormat';
 import { parsePlexLoudnessData } from '@/lib/loudness';
 import type { Album } from '@/types/album';
 import type { Artist } from '@/types/artist';
@@ -725,6 +726,7 @@ export class PlexClient {
 		const artist = track.grandparentTitle || 'Unknown Artist';
 		const album = track.parentTitle || '';
 		const loudnessData = parsePlexLoudnessData(media);
+		const audioFormat = parsePlexAudioFormat(media);
 
 		return {
 			id: track.ratingKey,
@@ -746,6 +748,7 @@ export class PlexClient {
 			artistLower: artist.toLowerCase(),
 			albumLower: album.toLowerCase(),
 			...(loudnessData ? { loudnessData } : {}),
+			...(audioFormat ? { audioFormat } : {}),
 		};
 	}
 

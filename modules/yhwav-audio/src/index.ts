@@ -8,6 +8,7 @@ export const isAvailable = (): boolean => {
 export {
 	type CrossfadeConfig,
 	default as YhwavAudioModule,
+	type NativeSignalPath,
 	type PlaybackState,
 	type Track,
 } from './YhwavAudioModule';
