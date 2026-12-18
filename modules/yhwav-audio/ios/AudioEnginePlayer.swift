@@ -110,8 +110,8 @@ final class AudioEnginePlayer {
 	/// end of the ramp so the track settles at its natural level with no post-crossfade jump.
 	var nextIncomingTrim: Float = 1.0
 
-	/// Sweep a lowpass down on the outgoing deck across the crossfade tail for a more musical blend.
-	var crossfadeLowpassTailEnabled: Bool = true
+	/// Sweep a lowpass down on the outgoing deck across the crossfade tail (user setting, off by default).
+	var crossfadeLowpassTailEnabled: Bool = false
 
 	/// User-initiated skips fade the incoming track in instead of hard-cutting.
 	var fadeInOnManualSkip: Bool = true
@@ -119,8 +119,11 @@ final class AudioEnginePlayer {
 
 	private(set) var currentTrackId: String?
 	private var currentFile: AVAudioFile?
-	private var currentFrameOffset: AVAudioFramePosition = 0
-	private var playerTimeBaseOffset: AVAudioFramePosition = 0
+	/// Active deck's player timeline → position in the current track (see `PlaybackClock`).
+	private var clock = PlaybackClock()
+	/// How each loaded track's file was obtained ("download" = user download on disk, "cache" = fetched into
+	/// the native cache), for the signal-path readout. Only the current/prepared tracks are kept.
+	private var sourceKindByTrack: [String: String] = [:]
 
 	private var nextFile: AVAudioFile?
 	private var nextTrackId: String?
@@ -220,6 +223,7 @@ final class AudioEnginePlayer {
 		deckB = AVAudioPlayerNode()
 		mixerNode = AVAudioMixerNode()
 		timePitchNode = AVAudioUnitTimePitch()
+		applyRateToTimePitch()
 		let lpA = Self.makeLowpass()
 		let lpB = Self.makeLowpass()
 		lowpassA = lpA
@@ -233,6 +237,7 @@ final class AudioEnginePlayer {
 		engine.attach(timePitchNode)
 
 		let format = engine.mainMixerNode.outputFormat(forBus: 0)
+		AudioDSPState.shared.setSampleRate(format.sampleRate)
 
 		let sem = DispatchSemaphore(value: 0)
 		var createdUnit: AVAudioUnit?
@@ -313,8 +318,7 @@ final class AudioEnginePlayer {
 		dspNode = nil
 		currentFile = nil
 		currentTrackId = nil
-		currentFrameOffset = 0
-		playerTimeBaseOffset = 0
+		clock.reset()
 		nextFile = nil
 		nextTrackId = nil
 		isNextScheduled = false
@@ -423,14 +427,14 @@ final class AudioEnginePlayer {
 
 		currentFile = file
 		currentTrackId = trackId
+		noteSourceKind(url.isFileURL ? "download" : "cache", for: trackId)
 		let sampleRate = file.processingFormat.sampleRate
 		// Start offset (e.g. restoring saved playback position): schedule a segment from that frame.
 		let startFrame: AVAudioFramePosition = {
 			guard let s = startAtSeconds, s > 0 else { return 0 }
 			return max(0, min(AVAudioFramePosition(s * sampleRate), file.length - 1))
 		}()
-		currentFrameOffset = startFrame
-		playerTimeBaseOffset = 0
+		clock.reset(startSeconds: Double(startFrame) / sampleRate)
 		cachedPlaybackSeconds = Double(startFrame) / sampleRate
 
 		let duration = Double(file.length) / sampleRate
@@ -459,7 +463,7 @@ final class AudioEnginePlayer {
 			_isPlaying = true
 			if fadeInSeconds > 0 { beginActiveDeckFadeIn(duration: fadeInSeconds) }
 		}
-		timePitchNode.rate = _rate
+		applyRateToTimePitch()
 
 		DispatchQueue.main.async { [weak self] in
 			self?.tickCrossfadeIfNeeded()
@@ -521,8 +525,7 @@ final class AudioEnginePlayer {
 		isStreaming = true
 		currentFile = nil
 		currentTrackId = trackId
-		currentFrameOffset = 0
-		playerTimeBaseOffset = 0
+		clock.reset()
 		cachedPlaybackSeconds = 0
 		let parsedDuration = source.duration
 		streamingDuration = parsedDuration > 0 ? parsedDuration : (expectedDurationSeconds ?? 0)
@@ -535,7 +538,7 @@ final class AudioEnginePlayer {
 		if let s = startAtSeconds, s > 0 {
 			let clamped = streamingDuration > 0 ? min(s, streamingDuration) : s
 			source.seek(toTime: clamped)
-			currentFrameOffset = AVAudioFramePosition(clamped * sr)
+			clock.reset(startSeconds: clamped)
 			cachedPlaybackSeconds = clamped
 		}
 
@@ -554,7 +557,7 @@ final class AudioEnginePlayer {
 			_isPlaying = true
 			if fadeInSeconds > 0 { beginActiveDeckFadeIn(duration: fadeInSeconds) }
 		}
-		timePitchNode.rate = _rate
+		applyRateToTimePitch()
 		startStreamPump(gen: gen)
 
 		yhLog("YhwavAudio: stream start trackId=\(trackId) dur~=\(Int(streamingDuration))s @\(Int(sr))Hz startPaused=\(startPaused)")
@@ -652,7 +655,6 @@ final class AudioEnginePlayer {
 		let gen = playGeneration
 		stopStreamPumpTimer()
 
-		let sr = streamReadFormat?.sampleRate ?? 44100
 		let clamped = max(0, streamingDuration > 0 ? min(seconds, streamingDuration) : seconds)
 		let wasPlaying = _isPlaying
 
@@ -669,8 +671,7 @@ final class AudioEnginePlayer {
 		}
 		source.seek(toTime: clamped)
 
-		currentFrameOffset = AVAudioFramePosition(clamped * sr)
-		playerTimeBaseOffset = 0
+		clock.reset(startSeconds: clamped)
 		cachedPlaybackSeconds = clamped
 		deckA.volume = _volume
 		deckB?.volume = 0
@@ -727,6 +728,8 @@ final class AudioEnginePlayer {
 			yhLog("YhwavAudio: scheduleNext trackId=\(trackId) stale (gen \(gen) != \(playGeneration))")
 			return
 		}
+
+		noteSourceKind(url.isFileURL ? "download" : "cache", for: trackId)
 
 		if crossfadeEnabled && !forceGapless {
 			let idle = idleNode
@@ -797,8 +800,7 @@ final class AudioEnginePlayer {
 		deckB.stop()
 		currentFile = nil
 		currentTrackId = nil
-		currentFrameOffset = 0
-		playerTimeBaseOffset = 0
+		clock.reset()
 		nextFile = nil
 		nextTrackId = nil
 		isNextScheduled = false
@@ -882,8 +884,7 @@ final class AudioEnginePlayer {
 		nextFile = nil
 		nextTrackId = nil
 
-		currentFrameOffset = clampedFrame
-		playerTimeBaseOffset = 0
+		clock.reset(startSeconds: Double(clampedFrame) / sampleRate)
 
 		let node = activeNode
 		node.scheduleSegment(file, startingFrame: clampedFrame, frameCount: remainingFrames, at: nil, completionCallbackType: .dataPlayedBack) { [weak self] _ in
@@ -921,9 +922,7 @@ final class AudioEnginePlayer {
 				  let playerTime = node.playerTime(forNodeTime: nodeTime) else {
 				return max(0, cachedPlaybackSeconds)
 			}
-			let sr = streamReadFormat?.sampleRate ?? playerTime.sampleRate
-			let frames = playerTime.sampleTime - playerTimeBaseOffset + currentFrameOffset
-			var pos = Double(frames) / sr
+			var pos = clock.position(sampleTime: playerTime.sampleTime, timelineSampleRate: playerTime.sampleRate)
 			if dur > 0 { pos = min(pos, dur) }
 			let clamped = max(0, pos)
 			cachedPlaybackSeconds = clamped
@@ -940,8 +939,9 @@ final class AudioEnginePlayer {
 			  let playerTime = node.playerTime(forNodeTime: nodeTime) else {
 			return max(0, min(cachedPlaybackSeconds, dur))
 		}
-		let frames = playerTime.sampleTime - playerTimeBaseOffset + currentFrameOffset
-		let pos = Double(frames) / file.processingFormat.sampleRate
+		// Divide by the player timeline's own rate, never the file's: after a crossfade/gapless handoff the
+		// node may be resampling this file to a different graph rate.
+		let pos = clock.position(sampleTime: playerTime.sampleTime, timelineSampleRate: playerTime.sampleRate)
 		let clamped = max(0, min(pos, dur))
 		cachedPlaybackSeconds = clamped
 		return clamped
@@ -974,9 +974,17 @@ final class AudioEnginePlayer {
 		get { _rate }
 		set {
 			_rate = max(0.5, min(2.0, newValue))
-			timePitchNode?.rate = _rate
+			applyRateToTimePitch()
 			yhLog("YhwavAudio: rate=\(_rate)")
 		}
+	}
+
+	/// Time-stretching is only needed off 1×; at 1× bypass the unit so the mix passes through untouched
+	/// (no phase-vocoder processing, latency or CPU).
+	private func applyRateToTimePitch() {
+		guard let node = timePitchNode else { return }
+		node.rate = _rate
+		node.bypass = abs(_rate - 1.0) < 0.001
 	}
 
 	// MARK: - Crossfade ramp
@@ -1148,8 +1156,7 @@ final class AudioEnginePlayer {
 		activeDeckIsA = !activeDeckIsA
 		currentFile = idleFile
 		currentTrackId = idleId
-		currentFrameOffset = 0
-		playerTimeBaseOffset = 0
+		clock.reset()
 		cachedPlaybackSeconds = 0
 
 		crossfadeIdleFile = nil
@@ -1189,8 +1196,7 @@ final class AudioEnginePlayer {
 			activeDeckIsA.toggle()
 			currentFile = nf
 			currentTrackId = nid
-			currentFrameOffset = 0
-			playerTimeBaseOffset = 0
+			clock.reset()
 			cachedPlaybackSeconds = 0
 			crossfadeIdleFile = nil
 			crossfadeIdleTrackId = nil
@@ -1209,18 +1215,14 @@ final class AudioEnginePlayer {
 			let gap = trackEndWallTime > 0 ? Int(now - trackEndWallTime) : 0
 			yhLog("YhwavAudio: transition trackId=\(trackId) → \(nid) gap=\(gap)ms")
 
-			let previousFileLength = currentFile?.length ?? 0
-			let node = activeNode
-			if let nt = node.lastRenderTime, nt.isSampleTimeValid,
-			   let pt = node.playerTime(forNodeTime: nt) {
-				playerTimeBaseOffset = pt.sampleTime - currentFrameOffset
-			} else {
-				playerTimeBaseOffset += previousFileLength - currentFrameOffset
-			}
+			// The next file was chained on the same node, so its timeline continues from where the previous
+			// segment ended. The previous track's played remainder is converted at the node's output rate,
+			// which may differ from either file's rate.
+			let previousDuration = currentFile.map { Double($0.length) / $0.processingFormat.sampleRate } ?? 0
+			clock.chainNextTrack(previousTrackDuration: previousDuration, timelineSampleRate: activeNode.outputFormat(forBus: 0).sampleRate)
 
 			currentFile = nf
 			currentTrackId = nid
-			currentFrameOffset = 0
 			nextFile = nil
 			nextTrackId = nil
 			isNextScheduled = false
@@ -1232,6 +1234,102 @@ final class AudioEnginePlayer {
 
 		trackEndWallTime = now
 		delegate?.enginePlayer(self, didFinishTrack: trackId)
+	}
+
+	// MARK: - Signal path (diagnostics)
+
+	private func noteSourceKind(_ kind: String, for trackId: String) {
+		let keep: Set<String> = [trackId, currentTrackId, nextTrackId, crossfadeIdleTrackId].reduce(into: []) { set, id in
+			if let id { set.insert(id) }
+		}
+		sourceKindByTrack = sourceKindByTrack.filter { keep.contains($0.key) }
+		sourceKindByTrack[trackId] = kind
+	}
+
+	/// What the engine is doing with the current track, stage by stage, as raw facts (formats, rates,
+	/// states). The JS side turns this into a readable signal path.
+	func signalPath() -> [String: Any] {
+		guard let engine = engine, deckA != nil, let mixerNode = mixerNode else { return ["engineRunning": false] }
+		var out: [String: Any] = [
+			"engineRunning": engine.isRunning,
+			"isPlaying": _isPlaying,
+			"volume": Double(_volume),
+			"deckSampleRate": activeNode.outputFormat(forBus: 0).sampleRate,
+			"mixerSampleRate": mixerNode.outputFormat(forBus: 0).sampleRate,
+			"outputMixerSampleRate": engine.mainMixerNode.outputFormat(forBus: 0).sampleRate,
+			"dspUnitPresent": dspNode != nil,
+		]
+		if let id = currentTrackId { out["trackId"] = id }
+
+		if isStreaming {
+			var source: [String: Any] = ["kind": "stream"]
+			if let format = streamingSource?.sourceFormat { source.merge(Self.describeEncoded(format)) { _, new in new } }
+			out["source"] = source
+			if let rate = streamReadFormat?.sampleRate { out["decoderSampleRate"] = rate }
+		} else if let file = currentFile {
+			var source: [String: Any] = ["kind": currentTrackId.flatMap { sourceKindByTrack[$0] } ?? "cache"]
+			source.merge(Self.describeEncoded(file.fileFormat)) { _, new in new }
+			let seconds = Double(file.length) / file.processingFormat.sampleRate
+			if seconds > 0, let size = (try? FileManager.default.attributesOfItem(atPath: file.url.path))?[.size] as? NSNumber {
+				source["bitrateKbps"] = size.doubleValue * 8 / seconds / 1000
+			}
+			out["source"] = source
+			out["decoderSampleRate"] = file.processingFormat.sampleRate
+		}
+
+		if let tp = timePitchNode { out["timePitch"] = ["rate": Double(tp.rate), "bypassed": tp.bypass] }
+		out["crossfade"] = [
+			"enabled": crossfadeEnabled,
+			"inProgress": crossfadeInProgress,
+			"curve": crossfadeCurve.rawValue,
+			"lowpassTail": crossfadeLowpassTailEnabled,
+			"nextPrepared": preparedNextTrackId != nil,
+		] as [String: Any]
+		return out
+	}
+
+	/// Codec / rate / channels / source bit depth of an encoded format (file or stream header).
+	private static func describeEncoded(_ format: AVAudioFormat) -> [String: Any] {
+		let asbd = format.streamDescription.pointee
+		var out: [String: Any] = [
+			"codec": codecName(asbd.mFormatID),
+			"sampleRate": asbd.mSampleRate,
+			"channels": Int(asbd.mChannelsPerFrame),
+		]
+		switch asbd.mFormatID {
+		case kAudioFormatLinearPCM:
+			if asbd.mBitsPerChannel > 0 { out["bitDepth"] = Int(asbd.mBitsPerChannel) }
+		case kAudioFormatAppleLossless, kAudioFormatFLAC:
+			// Lossless codecs carry the source PCM depth in the flags (kAppleLosslessFormatFlag_*BitSourceData).
+			switch asbd.mFormatFlags {
+			case 1: out["bitDepth"] = 16
+			case 2: out["bitDepth"] = 20
+			case 3: out["bitDepth"] = 24
+			case 4: out["bitDepth"] = 32
+			default: break
+			}
+		default:
+			break
+		}
+		return out
+	}
+
+	private static func codecName(_ id: AudioFormatID) -> String {
+		switch id {
+		case kAudioFormatFLAC: return "FLAC"
+		case kAudioFormatAppleLossless: return "ALAC"
+		case kAudioFormatLinearPCM: return "PCM"
+		case kAudioFormatMPEGLayer3: return "MP3"
+		case kAudioFormatMPEG4AAC: return "AAC"
+		case kAudioFormatMPEG4AAC_HE: return "HE-AAC"
+		case kAudioFormatMPEG4AAC_HE_V2: return "HE-AAC v2"
+		case kAudioFormatOpus: return "Opus"
+		case kAudioFormatAC3: return "AC-3"
+		case kAudioFormatEnhancedAC3: return "E-AC-3"
+		default:
+			let bytes = withUnsafeBytes(of: id.bigEndian) { Array($0) }
+			return String(bytes: bytes, encoding: .ascii)?.trimmingCharacters(in: .whitespaces) ?? "\(id)"
+		}
 	}
 
 	// MARK: - Format handling
@@ -1250,6 +1348,8 @@ final class AudioEnginePlayer {
 
 		let wasRunning = engine.isRunning
 		if wasRunning { engine.stop() }
+
+		AudioDSPState.shared.setSampleRate(fileFormat.sampleRate)
 
 		engine.disconnectNodeOutput(deckA)
 		engine.disconnectNodeOutput(deckB)

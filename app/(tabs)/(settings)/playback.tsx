@@ -173,10 +173,12 @@ export default function PlaybackScreen() {
 		crossfadeDurationSec,
 		crossfadeAdaptiveEnabled,
 		crossfadeCurve,
+		crossfadeLowpassTailEnabled,
 		setCrossfadeEnabled,
 		setCrossfadeDurationSec,
 		setCrossfadeAdaptiveEnabled,
 		setCrossfadeCurve,
+		setCrossfadeLowpassTailEnabled,
 	} = usePlaybackSettingsStore();
 
 	const [scrollEnabled, setScrollEnabled] = useState(true);
@@ -426,6 +428,14 @@ export default function PlaybackScreen() {
 									/>
 								))}
 							</Div>
+
+							<View style={[styles.divider, { backgroundColor: colors.surfaceTertiary }]} />
+							<SwitchRow
+								label='Lowpass tail'
+								description='Gradually muffle the outgoing track as it fades out.'
+								value={crossfadeLowpassTailEnabled}
+								onValueChange={setCrossfadeLowpassTailEnabled}
+							/>
 						</>
 					)}
 				</Div>

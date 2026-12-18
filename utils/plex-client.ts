@@ -1,10 +1,12 @@
 import { fetch } from 'expo/fetch';
 import { getIsOfflineMode } from '@/hooks/useOfflineModeStore';
+import { parsePlexAudioFormat } from '@/lib/audioFormat';
+import { parsePlexLoudnessData } from '@/lib/loudness';
 import type { Album } from '@/types/album';
 import type { Artist } from '@/types/artist';
 import type { HomeHub } from '@/types/home';
 import type { Playlist } from '@/types/playlist';
-import type { LoudnessData, Song } from '@/types/song';
+import type { Song } from '@/types/song';
 import { plexAuthService } from './plex-auth';
 import { plexDiscoveryService } from './plex-discovery';
 import { appendPlexIdentityQueryToUrl, buildPlexIdentityHeaders, encodePlexIdentityQueryString, getPlexAppVersion } from './plex-identity';
@@ -702,50 +704,6 @@ export class PlexClient {
 		return rawArray.map((item) => this.formatAlbum(item));
 	}
 
-	private parseLoudnessData(media: any): LoudnessData | undefined {
-		const part = media?.Part?.[0];
-		const raw = part?.Stream;
-		if (raw == null) return undefined;
-		const streams = Array.isArray(raw) ? raw : [raw];
-		const audio = streams.find(
-			(s: any) =>
-				s &&
-				(s.streamType === 2 ||
-					s.streamType === '2' ||
-					(s.loudness != null && s.loudness !== '') ||
-					(s.lra != null && s.lra !== '')),
-		);
-		if (!audio) return undefined;
-
-		const num = (v: unknown): number | undefined => {
-			if (v == null || v === '') return undefined;
-			const x = typeof v === 'string' ? Number.parseFloat(v) : Number(v);
-			return Number.isFinite(x) ? x : undefined;
-		};
-
-		const loudness = num(audio.loudness);
-		const gain = num(audio.gain);
-		const peak = num(audio.peak);
-		const lra = num(audio.lra);
-		const albumGain = num(audio.albumGain);
-		const albumPeak = num(audio.albumPeak);
-		const albumRange = num(audio.albumRange);
-
-		if (loudness == null && gain == null && peak == null && lra == null) {
-			return undefined;
-		}
-
-		return {
-			loudness: loudness ?? 0,
-			gain: gain ?? 0,
-			peak: peak ?? 0,
-			lra: lra ?? 0,
-			albumGain: albumGain ?? 0,
-			albumPeak: albumPeak ?? 0,
-			albumRange: albumRange ?? 0,
-		};
-	}
-
 	/**
 	 * Format a Plex track into our Song type
 	 */
@@ -767,7 +725,8 @@ export class PlexClient {
 		const title = track.title || 'Unknown Title';
 		const artist = track.grandparentTitle || 'Unknown Artist';
 		const album = track.parentTitle || '';
-		const loudnessData = this.parseLoudnessData(media);
+		const loudnessData = parsePlexLoudnessData(media);
+		const audioFormat = parsePlexAudioFormat(media);
 
 		return {
 			id: track.ratingKey,
@@ -789,6 +748,7 @@ export class PlexClient {
 			artistLower: artist.toLowerCase(),
 			albumLower: album.toLowerCase(),
 			...(loudnessData ? { loudnessData } : {}),
+			...(audioFormat ? { audioFormat } : {}),
 		};
 	}
 

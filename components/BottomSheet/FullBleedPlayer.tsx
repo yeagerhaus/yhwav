@@ -8,7 +8,6 @@ import { Platform, Pressable, StyleSheet } from 'react-native';
 import { ScrollView } from 'react-native-gesture-handler';
 import Animated, { FadeIn, FadeOut, useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { useActiveStreamFormat } from '@/hooks/useActiveStreamFormat';
 import { useAudioStore } from '@/hooks/useAudioStore';
 import { useColors } from '@/hooks/useColors';
 import { useUltraBlurColors } from '@/hooks/useUltraBlurColors';
@@ -17,6 +16,7 @@ const AnimatedBlurView = Animated.createAnimatedComponent(BlurView);
 
 import { Div } from '../Div';
 import { ExtraControls } from '../Player/ExtraControls';
+import { NowPlayingFormat } from '../Player/NowPlayingFormat';
 import { PlaybackControls } from '../Player/PlaybackControls';
 import { QueueList } from '../Player/QueueList';
 import { SongProgressBar } from '../Player/SongProgressBar';
@@ -98,7 +98,6 @@ export const FullBleedPlayer = React.memo(
 		const artworkBgColor = useAudioStore((state) => state.artworkBgColor);
 		const { colors: ultraBlur, hasColors } = useUltraBlurColors();
 		const colors = useColors();
-		const streamFormat = useActiveStreamFormat();
 
 		const MemoizedScrollComponent = React.useMemo(() => ScrollComponentToUse, [ScrollComponentToUse]);
 
@@ -117,16 +116,7 @@ export const FullBleedPlayer = React.memo(
 				<Div transparent style={styles.infoBlock}>
 					<Div transparent style={styles.eyebrowRow}>
 						<Text style={styles.eyebrow}>NOW PLAYING</Text>
-						{streamFormat ? (
-							// <Div transparent style={styles.streamBadge}>
-							// 	{streamFormat.isLocal ? (
-							// 		<SymbolView name='arrow.down.circle.fill' size={11} tintColor='rgba(255,255,255,0.8)' />
-							// 	) : (
-							// 		<SymbolView name='dot.radiowaves.up.forward' size={11} tintColor='rgba(255,255,255,0.8)' />
-							// 	)}
-							<Text style={styles.streamBadgeText}>{streamFormat.label.toUpperCase()}</Text>
-							// </Div>
-						) : null}
+						<NowPlayingFormat textStyle={styles.streamBadgeText} tintColor='rgba(255, 255, 255, 0.9)' uppercase />
 					</Div>
 					<Text style={styles.title} numberOfLines={3} ellipsizeMode='tail'>
 						{currentSong?.title}

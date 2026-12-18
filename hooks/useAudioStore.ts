@@ -4,6 +4,7 @@ import { create } from 'zustand';
 import { getStreamingPlaybackBitrateKbps } from '@/hooks/usePlaybackSettingsStore';
 import { computeCrossfadeDuration, computeIncomingLoudnessTrim } from '@/lib/crossfadeAlgorithm';
 import { rebaseDocumentUri } from '@/lib/downloadPaths';
+import { loudnessGainDb } from '@/lib/loudness';
 import { getCachedNetworkPlaybackRoute } from '@/lib/networkPlaybackRoute';
 import TrackPlayer, {
 	Capability,
@@ -444,11 +445,7 @@ function songToTrack(song: Song) {
  */
 function trackGainDb(song: Song): number | undefined {
 	if (song.source === 'podcast') return undefined;
-	const loudness = effectiveLoudnessData(song);
-	if (!loudness) return undefined;
-	if (loudness.gain) return loudness.gain;
-	if (loudness.loudness) return -18 - loudness.loudness;
-	return undefined;
+	return loudnessGainDb(effectiveLoudnessData(song));
 }
 
 /** Resume position for a podcast, from the progress store (the single source of truth). */

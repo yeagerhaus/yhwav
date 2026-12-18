@@ -8,6 +8,7 @@ import {
 	toAbsoluteDownloadUri,
 	toRelativeDownloadPath,
 } from '@/lib/downloadPaths';
+import { LOUDNESS_SNAPSHOT_FORMAT, readStoredLoudness } from '@/lib/loudness';
 import { storage } from '@/lib/storage';
 import type { Album } from '@/types/album';
 import type { Artist } from '@/types/artist';
@@ -50,6 +51,8 @@ export interface MusicDownload {
 	downloadedAt: number;
 	/** Snapshotted at download time for adaptive crossfade when offline or library lacks stream metadata. */
 	loudnessData?: LoudnessData;
+	/** Format of `loudnessData` (`LOUDNESS_SNAPSHOT_FORMAT`). Absent on legacy zero-filled snapshots. */
+	loudnessFormat?: number;
 }
 
 export interface DownloadedPlaylist {
@@ -254,7 +257,7 @@ async function downloadQueuedSong(song: Song, get: StoreGet, set: StoreSet, batc
 				artistKey: song.artistKey,
 				artworkUrl: song.artworkUrl,
 				downloadedAt: Date.now(),
-				...(song.loudnessData ? { loudnessData: song.loudnessData } : {}),
+				...(song.loudnessData ? { loudnessData: song.loudnessData, loudnessFormat: LOUDNESS_SNAPSHOT_FORMAT } : {}),
 			};
 
 			set((s) => {
@@ -339,7 +342,16 @@ export const useMusicDownloadsStore = create<MusicDownloadsState>((set, get) => 
 				for (const d of list) {
 					if (!d.fileName) hadLegacyRecords = true;
 					const rel = d.fileName ?? toRelativeDownloadPath(d.localUri, 'music');
-					downloads[d.songId] = { ...d, artworkUrl: resolve(d.artworkUrl), fileName: rel, localUri: toAbsoluteDownloadUri(rel) };
+					// Legacy snapshots are cleaned once here and re-marked, so later loads never touch them again.
+					const loudnessData = readStoredLoudness(d.loudnessData, d.loudnessFormat);
+					const { loudnessData: _stored, loudnessFormat: _format, ...record } = d;
+					downloads[d.songId] = {
+						...record,
+						artworkUrl: resolve(d.artworkUrl),
+						fileName: rel,
+						localUri: toAbsoluteDownloadUri(rel),
+						...(loudnessData ? { loudnessData, loudnessFormat: LOUDNESS_SNAPSHOT_FORMAT } : {}),
+					};
 				}
 			}
 
