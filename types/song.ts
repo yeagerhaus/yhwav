@@ -1,12 +1,15 @@
-/** Per-track loudness from Plex Stream analysis (LUFS, ReplayGain, etc.). */
+/**
+ * Per-track loudness from Plex Stream analysis (LUFS, ReplayGain, etc.). Each field is undefined when
+ * Plex didn't report it; 0 is a real value (e.g. 0 dB gain), never a stand-in for "missing".
+ */
 export type LoudnessData = {
-	loudness: number;
-	gain: number;
-	peak: number;
-	lra: number;
-	albumGain: number;
-	albumPeak: number;
-	albumRange: number;
+	loudness?: number;
+	gain?: number;
+	peak?: number;
+	lra?: number;
+	albumGain?: number;
+	albumPeak?: number;
+	albumRange?: number;
 };
 
 export type Song = {

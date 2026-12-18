@@ -41,8 +41,8 @@ struct CrossfadeConfigRecord: Record {
 	@Field var manualSkipFadeDuration: Double = 0.5
 	/// Crossfade volume curve: 0 equal-power, 1 linear, 2 logarithmic, 3 S-curve.
 	@Field var curve: Int = 0
-	/// Sweep a lowpass on the outgoing deck during the crossfade tail.
-	@Field var lowpassTail: Bool = true
+	/// Sweep a lowpass on the outgoing deck during the crossfade tail (user setting, off by default).
+	@Field var lowpassTail: Bool = false
 }
 
 struct PlaybackStateRecord: Record {
@@ -834,7 +834,7 @@ public final class YhwavAudioModule: Module {
 		let rate = old?.rate ?? 1.0
 		let nextDuration = old?.nextCrossfadeDuration ?? 4.0
 		let curve = old?.crossfadeCurve ?? .equalPower
-		let lowpass = old?.crossfadeLowpassTailEnabled ?? true
+		let lowpass = old?.crossfadeLowpassTailEnabled ?? false
 		old?.teardown()
 		enginePlayer = nil
 		nowPlayingManager.setupRemoteCommands()
