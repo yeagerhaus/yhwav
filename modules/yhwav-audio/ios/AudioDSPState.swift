@@ -2,8 +2,8 @@ import Accelerate
 import AVFoundation
 import os
 
-/// Shared DSP state: EQ, output gain, peak limiting ("normalization") and mono, applied inside the
-/// engine's custom render unit.
+/// Shared DSP state: EQ, output gain, loudness normalization, mono and an always-on lookahead safety
+/// limiter, applied inside the engine's custom render unit.
 ///
 /// Real-time safety: `processAudio` runs on the audio render thread, so it never allocates, never
 /// blocks, and never touches Swift collections. Control-side setters write *pending* parameters under a
@@ -15,6 +15,13 @@ final class AudioDSPState {
 	private static let maxBands = 16
 	private static let maxChannels = 8
 	private static let coeffsPerBand = 5
+
+	/// Limiter: ceiling −0.2 dBFS, ~1.5 ms lookahead, ~200 ms release. The lookahead ring is sized for
+	/// 2 ms at 192 kHz.
+	private static let limiterCeiling: Float = 0.977
+	private static let limiterLookaheadSeconds = 0.0015
+	private static let limiterReleaseSeconds = 0.2
+	private static let limiterMaxLookahead = 512
 
 	private let lock = os_unfair_lock_t.allocate(capacity: 1)
 
@@ -28,6 +35,15 @@ final class AudioDSPState {
 	private var pendingTrackGainLinear: Float = 1.0
 	private var pendingVersion: UInt64 = 0
 	private var pendingResetFilters = false
+	private var pendingLimiterLookahead = 2
+	private var pendingLimiterRelease: Float = 0
+	private var pendingResetLimiter = true
+	// Diagnostics (signal path readout); not consumed by the render thread.
+	private var pendingGainDb: Float = 0
+	private var pendingTrackGainDb: Float?
+	private var pendingSampleRate: Double = 44100
+	/// Lowest limiter gain the render thread has published since the last resetting `snapshot`.
+	private var pendingMeterMinGain: Float = 1
 
 	// MARK: Render-side state — touched only on the render thread
 	private var renderVersion: UInt64 = .max
@@ -39,11 +55,38 @@ final class AudioDSPState {
 	/// Normalization: per-track ReplayGain target and the smoothed gain actually applied.
 	private var rTrackGainTarget: Float = 1.0
 	private var rTrackGainCurrent: Float = 1.0
-	/// Safety limiter gain (≤ 1), with instant attack and slow release.
-	private var rLimiterGain: Float = 1.0
 	private let rCoeffs: UnsafeMutablePointer<Double>
 	/// Biquad delay state: [channel][band][z1, z2].
 	private let delays: UnsafeMutablePointer<Double>
+
+	// Limiter render state. All storage is preallocated; sizes are copied into instance constants so the
+	// render thread never touches lazily-initialized statics.
+	private let limCeiling: Float
+	private let limMaxLookahead: Int
+	private let limMaxChannels: Int
+	/// Lookahead L in frames (≥ 2). Audio is delayed by L − 1 frames.
+	private var limLookahead = 2
+	/// Per-frame release coefficient (one-pole toward unity gain).
+	private var limRelease: Float = 0
+	/// Delay line: [channel][limMaxLookahead], ring index `limDelayIdx` of length L − 1.
+	private let limDelay: UnsafeMutablePointer<Float>
+	private var limDelayIdx = 0
+	/// Sliding-window minimum of the required gain (monotonic deque over a ring of L + 1 slots).
+	private let limHoldPos: UnsafeMutablePointer<Int>
+	private let limHoldVal: UnsafeMutablePointer<Float>
+	private var limHoldHead = 0
+	private var limHoldCount = 0
+	/// Moving average of the released gain over L frames.
+	private let limBox: UnsafeMutablePointer<Float>
+	private var limBoxIdx = 0
+	private var limBoxSum: Double = 0
+	private var limRelGain: Float = 1
+	private var limFrame = 0
+	/// Lowest gain applied since the last publish to `pendingMeterMinGain` (render-owned).
+	private var limMeterMinGain: Float = 1
+	/// Per-channel sample pointers for the current buffer (filled per render call, never reallocated).
+	private let limChannels: UnsafeMutablePointer<UnsafeMutablePointer<Float>>
+	private let limDummyChannel: UnsafeMutablePointer<Float>
 
 	init() {
 		lock.initialize(to: os_unfair_lock())
@@ -55,12 +98,38 @@ final class AudioDSPState {
 		let delayCount = Self.maxChannels * Self.maxBands * 2
 		delays = .allocate(capacity: delayCount)
 		delays.initialize(repeating: 0, count: delayCount)
+
+		limCeiling = Self.limiterCeiling
+		limMaxLookahead = Self.limiterMaxLookahead
+		limMaxChannels = Self.maxChannels
+		limDelay = .allocate(capacity: limMaxChannels * limMaxLookahead)
+		limDelay.initialize(repeating: 0, count: limMaxChannels * limMaxLookahead)
+		limHoldPos = .allocate(capacity: limMaxLookahead + 1)
+		limHoldPos.initialize(repeating: 0, count: limMaxLookahead + 1)
+		limHoldVal = .allocate(capacity: limMaxLookahead + 1)
+		limHoldVal.initialize(repeating: 1, count: limMaxLookahead + 1)
+		limBox = .allocate(capacity: limMaxLookahead)
+		limBox.initialize(repeating: 1, count: limMaxLookahead)
+		limDummyChannel = .allocate(capacity: 1)
+		limDummyChannel.initialize(to: 0)
+		limChannels = .allocate(capacity: limMaxChannels)
+		limChannels.initialize(repeating: limDummyChannel, count: limMaxChannels)
+
+		let (lookahead, release) = Self.limiterParameters(sampleRate: 44100)
+		pendingLimiterLookahead = lookahead
+		pendingLimiterRelease = release
 	}
 
 	deinit {
 		pendingCoeffs.deallocate()
 		rCoeffs.deallocate()
 		delays.deallocate()
+		limDelay.deallocate()
+		limHoldPos.deallocate()
+		limHoldVal.deallocate()
+		limBox.deallocate()
+		limChannels.deallocate()
+		limDummyChannel.deallocate()
 		lock.deinitialize(count: 1)
 		lock.deallocate()
 	}
@@ -80,7 +149,10 @@ final class AudioDSPState {
 
 	func setOutputGainDb(_ db: Float) {
 		let linear = powf(10.0, db / 20.0)
-		update { pendingGainLinear = linear }
+		update {
+			pendingGainLinear = linear
+			pendingGainDb = db
+		}
 	}
 
 	func setNormalizationEnabled(_ v: Bool) {
@@ -96,7 +168,10 @@ final class AudioDSPState {
 	func setTrackGainDb(_ db: Float?) {
 		let clamped = max(-15, min(12, db ?? 0))
 		let linear = powf(10.0, clamped / 20.0)
-		update { pendingTrackGainLinear = linear }
+		update {
+			pendingTrackGainLinear = linear
+			pendingTrackGainDb = db == nil ? nil : clamped
+		}
 	}
 
 	func setEqualizerBands(_ bands: [(frequency: Float, gain: Float)], sampleRate: Float) {
@@ -115,6 +190,56 @@ final class AudioDSPState {
 
 	func resetFilterState() {
 		update { pendingResetFilters = true }
+	}
+
+	/// Call whenever the DSP unit's connection format changes (engine setup / reconnect). Re-derives the
+	/// limiter's lookahead and release for the new rate and clears its delay line so no stale audio from
+	/// before an engine restart is played.
+	func setSampleRate(_ sampleRate: Double) {
+		let (lookahead, release) = Self.limiterParameters(sampleRate: sampleRate)
+		update {
+			pendingLimiterLookahead = lookahead
+			pendingLimiterRelease = release
+			pendingResetLimiter = true
+			pendingSampleRate = sampleRate
+		}
+	}
+
+	/// Control-side readout for the signal-path diagnostics. With `resetMeter`, the limiter's peak-reduction
+	/// meter is cleared after reading, so each resetting read reports the peak since the previous one.
+	func snapshot(resetMeter: Bool) -> [String: Any] {
+		os_unfair_lock_lock(lock)
+		let eq = pendingEqEnabled
+		let bands = pendingBandCount
+		let gainDb = pendingGainDb
+		let normalize = pendingNormalize
+		let mono = pendingMono
+		let trackGainDb = pendingTrackGainDb
+		let lookahead = pendingLimiterLookahead
+		let sampleRate = pendingSampleRate
+		let meterMinGain = pendingMeterMinGain
+		if resetMeter { pendingMeterMinGain = 1 }
+		os_unfair_lock_unlock(lock)
+
+		var out: [String: Any] = [
+			"eqEnabled": eq,
+			"eqBandCount": bands,
+			"outputGainDb": Double(gainDb),
+			"normalizationEnabled": normalize,
+			"monoEnabled": mono,
+			"limiterCeilingDb": Double(20 * log10(Self.limiterCeiling)),
+			"limiterLookaheadMs": sampleRate > 0 ? Double(lookahead) / sampleRate * 1000 : 0,
+			"limiterPeakReductionDb": meterMinGain < 1 ? Double(20 * log10(max(meterMinGain, 1e-6))) : 0,
+		]
+		if let trackGainDb { out["trackGainDb"] = Double(trackGainDb) }
+		return out
+	}
+
+	private static func limiterParameters(sampleRate: Double) -> (lookahead: Int, release: Float) {
+		let sr = sampleRate > 0 ? sampleRate : 44100
+		let lookahead = max(2, min(limiterMaxLookahead, Int((sr * limiterLookaheadSeconds).rounded())))
+		let release = Float(1 - exp(-1 / (sr * limiterReleaseSeconds)))
+		return (lookahead, release)
 	}
 
 	// MARK: - Render thread
@@ -138,6 +263,9 @@ final class AudioDSPState {
 	/// Copy pending parameters into render-owned storage without ever blocking the render thread.
 	private func syncParametersIfPossible() {
 		guard os_unfair_lock_trylock(lock) else { return }
+		// Publish the limiter meter (previous buffers) while we hold the lock anyway.
+		if limMeterMinGain < pendingMeterMinGain { pendingMeterMinGain = limMeterMinGain }
+		limMeterMinGain = 1
 		if pendingVersion != renderVersion {
 			rEqEnabled = pendingEqEnabled
 			rGainLinear = pendingGainLinear
@@ -149,6 +277,12 @@ final class AudioDSPState {
 			if pendingResetFilters {
 				delays.update(repeating: 0, count: Self.maxChannels * Self.maxBands * 2)
 				pendingResetFilters = false
+			}
+			limRelease = pendingLimiterRelease
+			if pendingResetLimiter || pendingLimiterLookahead != limLookahead {
+				limLookahead = pendingLimiterLookahead
+				resetLimiter()
+				pendingResetLimiter = false
 			}
 			renderVersion = pendingVersion
 		}
@@ -196,30 +330,14 @@ final class AudioDSPState {
 		}
 
 		if rNormalize {
-			// 1) Smoothed per-track loudness gain.
+			// Smoothed per-track loudness gain.
 			let (gStart, gEnd) = advanceTrackGain(frameCount: frameCount)
 			for ch in 0..<bufferCount {
 				guard let mData = list[ch].mData else { continue }
 				applyRamp(mData.assumingMemoryBound(to: Float.self), frameCount: frameCount, stride: 1, from: gStart, to: gEnd)
 			}
-			// 2) Safety limiter against clipping from positive gain.
-			var globalPeak: Float = 0
-			for ch in 0..<bufferCount {
-				guard let mData = list[ch].mData else { continue }
-				var peak: Float = 0
-				vDSP_maxmgv(mData.assumingMemoryBound(to: Float.self), 1, &peak, vDSP_Length(frameCount))
-				if peak > globalPeak { globalPeak = peak }
-			}
-			let (lStart, lEnd) = advanceLimiter(peak: globalPeak, frameCount: frameCount)
-			if lStart < 1 || lEnd < 1 {
-				for ch in 0..<bufferCount {
-					guard let mData = list[ch].mData else { continue }
-					applyRamp(mData.assumingMemoryBound(to: Float.self), frameCount: frameCount, stride: 1, from: lStart, to: lEnd)
-				}
-			}
 		} else {
 			rTrackGainCurrent = 1
-			rLimiterGain = 1
 		}
 
 		if rMono && bufferCount >= 2 {
@@ -236,6 +354,15 @@ final class AudioDSPState {
 				}
 			}
 		}
+
+		// Always last: nothing downstream may push the signal over the ceiling.
+		var limCount = 0
+		for ch in 0..<min(bufferCount, limMaxChannels) {
+			guard let mData = list[ch].mData else { continue }
+			limChannels[limCount] = mData.assumingMemoryBound(to: Float.self)
+			limCount += 1
+		}
+		applyLimiter(channelCount: limCount, frameCount: frameCount, stride: 1)
 	}
 
 	private func processInterleaved(list: UnsafeMutableAudioBufferListPointer, frameCount: Int) {
@@ -261,17 +388,8 @@ final class AudioDSPState {
 			for ch in 0..<channelCount {
 				applyRamp(samples + ch, frameCount: frameCount, stride: channelCount, from: gStart, to: gEnd)
 			}
-			var peak: Float = 0
-			vDSP_maxmgv(samples, 1, &peak, vDSP_Length(totalSamples))
-			let (lStart, lEnd) = advanceLimiter(peak: peak, frameCount: frameCount)
-			if lStart < 1 || lEnd < 1 {
-				for ch in 0..<channelCount {
-					applyRamp(samples + ch, frameCount: frameCount, stride: channelCount, from: lStart, to: lEnd)
-				}
-			}
 		} else {
 			rTrackGainCurrent = 1
-			rLimiterGain = 1
 		}
 
 		if rMono && channelCount >= 2 {
@@ -283,6 +401,11 @@ final class AudioDSPState {
 				for ch in 0..<channelCount { samples[idx + ch] = avg }
 			}
 		}
+
+		// Always last: nothing downstream may push the signal over the ceiling.
+		let limCount = min(channelCount, limMaxChannels)
+		for ch in 0..<limCount { limChannels[ch] = samples + ch }
+		applyLimiter(channelCount: limCount, frameCount: frameCount, stride: channelCount)
 	}
 
 	// MARK: - Gain smoothing (render thread)
@@ -299,17 +422,92 @@ final class AudioDSPState {
 		return (start, rTrackGainCurrent)
 	}
 
-	/// Limiter: clamp instantly when the buffer would clip (attack), recover slowly (~1 s release).
-	private func advanceLimiter(peak: Float, frameCount: Int) -> (Float, Float) {
-		let start = rLimiterGain
-		let needed: Float = peak > 1 ? 1 / peak : 1
-		if needed < rLimiterGain {
-			rLimiterGain = needed
-			// Attack: apply the reduction for the whole buffer so nothing clips.
-			return (needed, needed)
+	// MARK: - Lookahead limiter (render thread)
+	//
+	// Per frame: required gain r = ceiling / peak (1 when under the ceiling) → minimum of r over the last
+	// L frames (hold) → one-pole release toward 1 (never above the hold) → moving average over L frames →
+	// applied to the audio delayed by L − 1 frames. Because the hold keeps a peak's r for L frames and the
+	// average spans L frames, the averaged gain is ≤ r by the time that peak leaves the delay line, so the
+	// output never exceeds the ceiling, and gain changes are linear ramps rather than steps.
+
+	private func resetLimiter() {
+		let channelsTimesLookahead = limMaxChannels * limMaxLookahead
+		limDelay.update(repeating: 0, count: channelsTimesLookahead)
+		limBox.update(repeating: 1, count: limMaxLookahead)
+		limBoxSum = Double(limLookahead)
+		limBoxIdx = 0
+		limDelayIdx = 0
+		limHoldHead = 0
+		limHoldCount = 0
+		limRelGain = 1
+		limFrame = 0
+	}
+
+	/// Limit `channelCount` channels from `limChannels`, in place. `stride` is 1 for planar data or the
+	/// channel count for interleaved data.
+	private func applyLimiter(channelCount: Int, frameCount: Int, stride: Int) {
+		guard channelCount > 0 else { return }
+		let lookahead = limLookahead
+		let delayLength = lookahead - 1
+		let holdCapacity = limMaxLookahead + 1
+		let ceiling = limCeiling
+		let release = limRelease
+		let invLookahead = 1.0 / Double(lookahead)
+		var meterMinGain = limMeterMinGain
+
+		var offset = 0
+		for _ in 0..<frameCount {
+			var peak: Float = 0
+			for ch in 0..<channelCount {
+				let a = abs(limChannels[ch][offset])
+				if a > peak { peak = a }
+			}
+			let required: Float = peak > ceiling ? ceiling / peak : 1
+
+			// Hold: push `required`, dropping queued values it dominates, then expire frames older than L.
+			let frame = limFrame
+			while limHoldCount > 0 {
+				let back = (limHoldHead + limHoldCount - 1) % holdCapacity
+				if limHoldVal[back] >= required { limHoldCount -= 1 } else { break }
+			}
+			let tail = (limHoldHead + limHoldCount) % holdCapacity
+			limHoldPos[tail] = frame
+			limHoldVal[tail] = required
+			limHoldCount += 1
+			while limHoldPos[limHoldHead] <= frame - lookahead {
+				limHoldHead = (limHoldHead + 1) % holdCapacity
+				limHoldCount -= 1
+			}
+			let held = limHoldVal[limHoldHead]
+
+			limRelGain = min(held, limRelGain + (1 - limRelGain) * release)
+
+			limBoxSum += Double(limRelGain) - Double(limBox[limBoxIdx])
+			limBox[limBoxIdx] = limRelGain
+			limBoxIdx += 1
+			if limBoxIdx == lookahead {
+				limBoxIdx = 0
+				// Re-sum once per window so floating-point drift can't accumulate.
+				var sum: Double = 0
+				for i in 0..<lookahead { sum += Double(limBox[i]) }
+				limBoxSum = sum
+			}
+			let gain = Float(limBoxSum * invLookahead)
+			if gain < meterMinGain { meterMinGain = gain }
+
+			for ch in 0..<channelCount {
+				let sample = limChannels[ch] + offset
+				let line = limDelay + ch * limMaxLookahead
+				let delayed = line[limDelayIdx]
+				line[limDelayIdx] = sample.pointee
+				sample.pointee = delayed * gain
+			}
+			limDelayIdx += 1
+			if limDelayIdx == delayLength { limDelayIdx = 0 }
+			limFrame &+= 1
+			offset += stride
 		}
-		rLimiterGain += (needed - rLimiterGain) * smoothing(frameCount: frameCount, seconds: 1.0)
-		return (start, rLimiterGain)
+		limMeterMinGain = meterMinGain
 	}
 
 	/// Multiply one channel by a gain that ramps linearly from `from` to `to` across the buffer.

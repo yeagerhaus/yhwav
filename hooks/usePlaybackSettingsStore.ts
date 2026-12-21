@@ -18,6 +18,7 @@ const STORAGE_CROSSFADE_ENABLED = 'PLAYBACK_CROSSFADE_ENABLED';
 const STORAGE_CROSSFADE_DURATION = 'PLAYBACK_CROSSFADE_DURATION';
 const STORAGE_CROSSFADE_ADAPTIVE = 'PLAYBACK_CROSSFADE_ADAPTIVE';
 const STORAGE_CROSSFADE_CURVE = 'PLAYBACK_CROSSFADE_CURVE';
+const STORAGE_CROSSFADE_LOWPASS_TAIL = 'PLAYBACK_CROSSFADE_LOWPASS_TAIL';
 
 /** Crossfade volume-ramp shape. Order matches the native `CrossfadeCurve` enum. */
 export const CROSSFADE_CURVES = ['equalPower', 'linear', 'logarithmic', 'sCurve'] as const;
@@ -116,6 +117,8 @@ interface PlaybackSettingsState {
 	crossfadeDurationSec: number;
 	crossfadeAdaptiveEnabled: boolean;
 	crossfadeCurve: CrossfadeCurve;
+	/** Sweep a lowpass down on the outgoing track during the crossfade tail. */
+	crossfadeLowpassTailEnabled: boolean;
 
 	hydrate: () => void;
 	syncNativeCrossfade: () => void;
@@ -134,22 +137,28 @@ interface PlaybackSettingsState {
 	setCrossfadeDurationSec: (seconds: number) => void;
 	setCrossfadeAdaptiveEnabled: (enabled: boolean) => void;
 	setCrossfadeCurve: (curve: CrossfadeCurve) => void;
+	setCrossfadeLowpassTailEnabled: (enabled: boolean) => void;
 }
 
 function applyBandsToNative(bands: EQBand[]) {
 	TrackPlayer.setEqualizerBands(bands).catch(() => {});
 }
 
-function pushCrossfadeConfigToNative(enabled: boolean, defaultDuration: number, curve: CrossfadeCurve, minDuration = 1, maxDuration = 12) {
+type CrossfadeSettings = Pick<
+	PlaybackSettingsState,
+	'crossfadeEnabled' | 'crossfadeDurationSec' | 'crossfadeCurve' | 'crossfadeLowpassTailEnabled'
+>;
+
+function pushCrossfadeConfigToNative(s: CrossfadeSettings) {
 	TrackPlayer.setCrossfadeConfig({
-		enabled,
-		defaultDuration,
-		minDuration,
-		maxDuration,
+		enabled: s.crossfadeEnabled,
+		defaultDuration: s.crossfadeDurationSec,
+		minDuration: 1,
+		maxDuration: 12,
 		fadeInOnManualSkip: true,
 		manualSkipFadeDuration: 0.5,
-		curve: crossfadeCurveToNative(curve),
-		lowpassTail: true,
+		curve: crossfadeCurveToNative(s.crossfadeCurve),
+		lowpassTail: s.crossfadeLowpassTailEnabled,
 	}).catch(() => {});
 }
 
@@ -168,10 +177,10 @@ export const usePlaybackSettingsStore = create<PlaybackSettingsState>((set, get)
 	crossfadeDurationSec: 4,
 	crossfadeAdaptiveEnabled: true,
 	crossfadeCurve: 'equalPower',
+	crossfadeLowpassTailEnabled: false,
 
 	syncNativeCrossfade: () => {
-		const { crossfadeEnabled, crossfadeDurationSec, crossfadeCurve } = get();
-		pushCrossfadeConfigToNative(crossfadeEnabled, crossfadeDurationSec, crossfadeCurve);
+		pushCrossfadeConfigToNative(get());
 	},
 
 	hydrate: () => {
@@ -186,6 +195,7 @@ export const usePlaybackSettingsStore = create<PlaybackSettingsState>((set, get)
 			const crossfadeDurRaw = storage.getString(STORAGE_CROSSFADE_DURATION);
 			const crossfadeAdRaw = storage.getString(STORAGE_CROSSFADE_ADAPTIVE);
 			const crossfadeCurveRaw = storage.getString(STORAGE_CROSSFADE_CURVE);
+			const crossfadeLowpassTailRaw = storage.getString(STORAGE_CROSSFADE_LOWPASS_TAIL);
 
 			const eqEnabled = eqEnabledRaw === '1';
 			const bands = bandsRaw ? JSON.parse(bandsRaw) : DEFAULT_BANDS;
@@ -199,6 +209,8 @@ export const usePlaybackSettingsStore = create<PlaybackSettingsState>((set, get)
 			const crossfadeCurve: CrossfadeCurve = CROSSFADE_CURVES.includes(crossfadeCurveRaw as CrossfadeCurve)
 				? (crossfadeCurveRaw as CrossfadeCurve)
 				: 'equalPower';
+			// Off unless the user turned it on (it used to be always on, with no setting).
+			const crossfadeLowpassTailEnabled = crossfadeLowpassTailRaw === '1';
 
 			let streamingBitrateWifi: number | null;
 			let streamingBitrateCellular: number | null;
@@ -260,9 +272,10 @@ export const usePlaybackSettingsStore = create<PlaybackSettingsState>((set, get)
 				crossfadeDurationSec: Number.isFinite(crossfadeDurationSec) ? crossfadeDurationSec : 4,
 				crossfadeAdaptiveEnabled,
 				crossfadeCurve,
+				crossfadeLowpassTailEnabled,
 			});
 
-			pushCrossfadeConfigToNative(crossfadeEnabled, Number.isFinite(crossfadeDurationSec) ? crossfadeDurationSec : 4, crossfadeCurve);
+			pushCrossfadeConfigToNative(get());
 
 			TrackPlayer.setEqualizerEnabled(eqEnabled).catch(() => {});
 			applyBandsToNative(bands);
@@ -354,14 +367,14 @@ export const usePlaybackSettingsStore = create<PlaybackSettingsState>((set, get)
 	setCrossfadeEnabled: (enabled: boolean) => {
 		set({ crossfadeEnabled: enabled });
 		storage.set(STORAGE_CROSSFADE_ENABLED, enabled ? '1' : '0');
-		pushCrossfadeConfigToNative(enabled, get().crossfadeDurationSec, get().crossfadeCurve);
+		pushCrossfadeConfigToNative(get());
 	},
 
 	setCrossfadeDurationSec: (seconds: number) => {
 		const clamped = Math.max(1, Math.min(12, Math.round(seconds * 10) / 10));
 		set({ crossfadeDurationSec: clamped });
 		storage.set(STORAGE_CROSSFADE_DURATION, String(clamped));
-		pushCrossfadeConfigToNative(get().crossfadeEnabled, clamped, get().crossfadeCurve);
+		pushCrossfadeConfigToNative(get());
 	},
 
 	setCrossfadeAdaptiveEnabled: (enabled: boolean) => {
@@ -372,6 +385,12 @@ export const usePlaybackSettingsStore = create<PlaybackSettingsState>((set, get)
 	setCrossfadeCurve: (curve: CrossfadeCurve) => {
 		set({ crossfadeCurve: curve });
 		storage.set(STORAGE_CROSSFADE_CURVE, curve);
-		pushCrossfadeConfigToNative(get().crossfadeEnabled, get().crossfadeDurationSec, curve);
+		pushCrossfadeConfigToNative(get());
+	},
+
+	setCrossfadeLowpassTailEnabled: (enabled: boolean) => {
+		set({ crossfadeLowpassTailEnabled: enabled });
+		storage.set(STORAGE_CROSSFADE_LOWPASS_TAIL, enabled ? '1' : '0');
+		pushCrossfadeConfigToNative(get());
 	},
 }));

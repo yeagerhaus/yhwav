@@ -13,6 +13,7 @@ import { useColors } from '@/hooks/useColors';
 import { useMusicDownloadsStore } from '@/hooks/useMusicDownloadsStore';
 import { useOfflineFilteredLibrary } from '@/hooks/useOfflineFilteredLibrary';
 import { useThemeColor } from '@/hooks/useThemeColor';
+import { summarizeAlbumFormat } from '@/lib/audioFormat';
 import type { Song } from '@/types/song';
 
 export default function AlbumDetailScreen() {
@@ -71,6 +72,7 @@ export default function AlbumDetailScreen() {
 		}
 	}, [artwork, albumId]);
 
+	const formatSummary = useMemo(() => summarizeAlbumFormat(songs.map((s) => s.audioFormat)), [songs]);
 	const downloadedCount = useMemo(() => songs.filter((s) => !!downloads[s.id]).length, [songs, downloads]);
 	const isFullyDownloaded = songs.length > 0 && downloadedCount === songs.length;
 	const isActive = useMemo(
@@ -118,9 +120,9 @@ export default function AlbumDetailScreen() {
 								{artistName}
 							</Text>
 						)}
-						{album?.year && (
+						{(album?.year || formatSummary) && (
 							<Text type='bodySM' colorVariant='secondary'>
-								{album.year}
+								{[album?.year, formatSummary].filter(Boolean).join(' · ')}
 							</Text>
 						)}
 					</Div>
@@ -144,6 +146,7 @@ export default function AlbumDetailScreen() {
 			albumTitle,
 			artistName,
 			album?.year,
+			formatSummary,
 			songs.length,
 			handleDownload,
 			isActive,

@@ -11,6 +11,7 @@ import { useAlbums } from '@/hooks/useAlbums';
 import { useArtists } from '@/hooks/useArtists';
 import { useAudioStore } from '@/hooks/useAudioStore';
 import { usePodcastProgressStore } from '@/hooks/usePodcastProgressStore';
+import { NowPlayingFormat } from './NowPlayingFormat';
 
 const { width } = Dimensions.get('window');
 
@@ -132,6 +133,9 @@ export const SongInfo = React.memo(() => {
 							{title}
 						</Text>
 						<Text style={styles.artist}>{artist}</Text>
+						<Div transparent style={styles.format}>
+							<NowPlayingFormat />
+						</Div>
 					</Div>
 					<Div transparent style={styles.titleIcons}>
 						{/* <Pressable style={styles.iconButton}>
@@ -188,6 +192,9 @@ const styles = StyleSheet.create({
 		fontSize: 18,
 		opacity: 0.7,
 		color: '#fff',
+	},
+	format: {
+		marginTop: 6,
 	},
 	iconButton: {
 		width: 32,

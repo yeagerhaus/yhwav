@@ -4,7 +4,7 @@
  */
 
 import React from 'react';
-import { isAvailable, YhwavAudioModule } from '@/modules/yhwav-audio';
+import { isAvailable, type NativeSignalPath, YhwavAudioModule } from '@/modules/yhwav-audio';
 
 export const Event = {
 	PlaybackProgressUpdated: 'playback-progress-updated',
@@ -206,6 +206,13 @@ const TrackPlayer = {
 		if (!p) return { state: State.Stopped, position: 0, duration: 0, buffered: undefined };
 		const s = await p.getPlaybackState();
 		return { state: s.state, position: s.position, duration: s.duration, buffered: s.buffered };
+	},
+
+	/** Native signal-path readout, or null when the module (or this build of it) doesn't provide one. */
+	async getSignalPath(resetMeters = false): Promise<NativeSignalPath | null> {
+		const p = getPlayer();
+		if (!p?.getSignalPath) return null;
+		return p.getSignalPath(resetMeters);
 	},
 
 	async getActiveTrackIndex(): Promise<number | undefined> {
