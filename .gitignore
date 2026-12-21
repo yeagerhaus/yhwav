@@ -1,5 +1,6 @@
 # Node and Bun dependencies
 node_modules/
+.claude/
 .bun/
 
 # Expo
